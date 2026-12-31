@@ -14,4 +14,4 @@ checks:
     cmd: python3 -m unittest discover -s tests -v
 
   git-diagnostic:
-    cmd: git --version
+    cmd: [sh, -c, 'git --version && printf "Base revision: %s\n" "$CHAINGUARD_BASE_REVISION" && git diff --name-status "$CHAINGUARD_BASE_REVISION" HEAD']
