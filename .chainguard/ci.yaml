@@ -6,8 +6,6 @@ checks:
   hello:
     cmd: ls -la
   security-scan:
-    cmd: python3 -m scanner.main .
+    cmd: [sh, -c, 'python3 -m scanner.main --base "$CHAINGUARD_BASE_REVISION"']
   unit-tests:
     cmd: python3 -m unittest discover -s tests -v
-  git-diagnostic:
-    cmd: [sh, -c, 'git -c safe.directory=/work -C /work rev-parse --show-toplevel && git -c safe.directory=/work -C /work diff --name-status "$CHAINGUARD_BASE_REVISION" HEAD']

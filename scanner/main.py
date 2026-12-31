@@ -1,9 +1,12 @@
 
+import argparse
+import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
-# Initial rules for detecting potential hardcoded secrets.
+# Initial deterministic security rules.
 SECRET_PATTERNS = [
     (
         "SEC001",
@@ -29,6 +32,32 @@ SECRET_PATTERNS = [
     ),
 ]
 
+IGNORED_DIRS = {
+    ".git",
+    ".venv",
+    "venv",
+    "__pycache__",
+    "node_modules",
+    ".idea",
+}
+
+SUPPORTED_EXTENSIONS = {
+    ".py", ".js", ".jsx", ".ts", ".tsx",
+    ".json", ".yaml", ".yml", ".toml",
+    ".env", ".txt", ".sh",
+}
+
+
+def is_supported_file(file_path: Path) -> bool:
+    """Check whether a file should be scanned."""
+    if file_path.suffix.lower() not in SUPPORTED_EXTENSIONS:
+        return False
+
+    if any(part in IGNORED_DIRS for part in file_path.parts):
+        return False
+
+    return True
+
 
 def scan_file(file_path: Path) -> list[dict]:
     """Scan one text file for potential hardcoded secrets."""
@@ -42,69 +71,141 @@ def scan_file(file_path: Path) -> list[dict]:
     for line_number, line in enumerate(content.splitlines(), start=1):
         for rule_id, description, pattern, remediation in SECRET_PATTERNS:
             if pattern.search(line):
-                findings.append(
-    {
-        "rule_id": rule_id,
-        "description": description,
-        "file": str(file_path),
-        "line": line_number,
-        "remediation": remediation,
-    }
-)
+                findings.append({
+                    "rule_id": rule_id,
+                    "description": description,
+                    "file": str(file_path),
+                    "line": line_number,
+                    "remediation": remediation,
+                })
 
     return findings
 
 
 def scan_directory(root: Path) -> list[dict]:
-    """Scan supported source files while skipping generated directories."""
+    """Scan all supported files in a directory."""
     findings = []
-    ignored_dirs = {
-        ".git",
-        ".venv",
-        "venv",
-        "__pycache__",
-        "node_modules",
-        ".idea",
-    }
-    supported_extensions = {
-        ".py", ".js", ".jsx", ".ts", ".tsx",
-        ".json", ".yaml", ".yml", ".toml",
-        ".env", ".txt", ".sh",
-    }
 
     for file_path in root.rglob("*"):
-        if not file_path.is_file():
+        if file_path.is_file() and is_supported_file(file_path):
+            findings.extend(scan_file(file_path))
+
+    return findings
+
+
+def get_changed_files(root: Path, base_revision: str) -> list[Path]:
+    """Get added, copied, modified, renamed and type-changed files from Git."""
+    command = [
+        "git",
+        "-c",
+        f"safe.directory={root}",
+        "-C",
+        str(root),
+        "diff",
+        "--name-only",
+        "-z",
+        "--diff-filter=ACMRT",
+        base_revision,
+        "HEAD",
+        "--",
+    ]
+
+    try:
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            check=True,
+        )
+    except FileNotFoundError:
+        raise RuntimeError("Git is not installed or not available.")
+    except subprocess.CalledProcessError as error:
+        message = error.stderr.decode(errors="replace").strip()
+        raise RuntimeError(f"Git diff failed: {message}")
+
+    changed_paths = []
+
+    for raw_path in result.stdout.split(b"\0"):
+        if not raw_path:
             continue
 
-        if any(part in ignored_dirs for part in file_path.parts):
+        relative_path = Path(os.fsdecode(raw_path))
+        absolute_path = (root / relative_path).resolve()
+
+        # Do not allow paths outside the repository.
+        if not absolute_path.is_relative_to(root):
             continue
 
-        if file_path.suffix.lower() not in supported_extensions:
-            continue
+        if absolute_path.is_file() and is_supported_file(relative_path):
+            changed_paths.append(absolute_path)
 
+    return changed_paths
+
+
+def scan_changed_files(root: Path, base_revision: str) -> list[dict]:
+    """Scan only files changed between the base revision and HEAD."""
+    changed_files = get_changed_files(root, base_revision)
+    findings = []
+
+    print(f"PR-Sentinel: Checking {len(changed_files)} changed file(s).")
+
+    for file_path in changed_files:
         findings.extend(scan_file(file_path))
 
     return findings
 
 
 def main():
-    root = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(".")
-    findings = scan_directory(root)
+    parser = argparse.ArgumentParser(
+        description="PR-Sentinel security scanner"
+    )
+    parser.add_argument(
+        "root",
+        nargs="?",
+        default=".",
+        help="Repository directory (default: current directory)",
+    )
+    parser.add_argument(
+        "--base",
+        help="Git base revision. When supplied, only changed files are scanned.",
+    )
+
+    args = parser.parse_args()
+    root = Path(args.root).resolve()
+
+    if not root.is_dir():
+        print(f"Error: Directory not found: {root}")
+        sys.exit(2)
+
+    base_revision = (
+        args.base or os.environ.get("CHAINGUARD_BASE_REVISION")
+    )
+
+    try:
+        if base_revision:
+            findings = scan_changed_files(root, base_revision)
+            scan_mode = "changed files"
+        else:
+            findings = scan_directory(root)
+            scan_mode = "full repository"
+
+    except RuntimeError as error:
+        print(f"PR-Sentinel error: {error}")
+        sys.exit(2)
 
     if findings:
-        print("PR-Sentinel: Potential security issues detected")
+        print(f"\nPR-Sentinel: Security issues detected ({scan_mode})")
 
         for finding in findings:
             print(
                 f"{finding['file']}:{finding['line']} "
                 f"[{finding['rule_id']}] {finding['description']}"
             )
-            print(f"   Remediation: {finding['remediation']}")
-            
+            print(f"  Remediation: {finding['remediation']}")
+
         print(f"\nTotal findings: {len(findings)}")
         sys.exit(1)
 
-    print("PR-Sentinel: No potential hardcoded secrets detected.")
+    print(f"PR-Sentinel: No potential hardcoded secrets detected ({scan_mode}).")
     sys.exit(0)
 
 
