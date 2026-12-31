@@ -14,4 +14,4 @@ checks:
     cmd: python3 -m unittest discover -s tests -v
 
   git-diagnostic:
-    cmd: [sh, -c, 'pwd && ls -la && ls -la /work && git -C /work rev-parse --show-toplevel && git -C /work diff --name-status "$CHAINGUARD_BASE_REVISION" HEAD']
+    cmd: [sh, -c, 'git --version && git -c safe.directory=/work -C /work rev-parse --show-toplevel && printf "Base revision: %s\n" "$CHAINGUARD_BASE_REVISION" && git -c safe.directory=/work -C /work diff --name-status "$CHAINGUARD_BASE_REVISION" HEAD']
