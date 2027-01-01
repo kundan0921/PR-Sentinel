@@ -1,3 +1,4 @@
+
 version: 1
 environment:
   image: cgr.dev/chainguard/python@sha256:35930f6f77fed6f8510ebfd0634f50843368e65d4ee4695aff3330b29ef01bb9
@@ -5,6 +6,6 @@ checks:
   hello:
     cmd: ls -la
   security-scan:
-    cmd: python3 -m scanner.main .
+    cmd: [sh, -c, 'python3 -m scanner.main --base "$CHAINGUARD_BASE_REVISION"']
   unit-tests:
     cmd: python3 -m unittest discover -s tests -v
