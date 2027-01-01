@@ -1,12 +1,13 @@
-
 import argparse
+import json
 import os
 import re
 import subprocess
 import sys
 from pathlib import Path
 
-# Initial deterministic security rules.
+
+# Existing deterministic secret detection rules.
 SECRET_PATTERNS = [
     (
         "SEC001",
@@ -32,6 +33,7 @@ SECRET_PATTERNS = [
     ),
 ]
 
+
 IGNORED_DIRS = {
     ".git",
     ".venv",
@@ -41,6 +43,7 @@ IGNORED_DIRS = {
     ".idea",
 }
 
+
 SUPPORTED_EXTENSIONS = {
     ".py", ".js", ".jsx", ".ts", ".tsx",
     ".json", ".yaml", ".yml", ".toml",
@@ -48,18 +51,32 @@ SUPPORTED_EXTENSIONS = {
 }
 
 
+# Shells that can execute inline commands.
+SHELL_EXECUTION_FLAGS = {
+    "bash": {"-c", "--command"},
+    "sh": {"-c", "--command"},
+    "zsh": {"-c", "--command"},
+    "dash": {"-c"},
+    "ksh": {"-c", "--command"},
+    "cmd": {"/c", "/k"},
+    "powershell": {"-c", "-command", "-encodedcommand"},
+    "pwsh": {"-c", "-command", "-encodedcommand"},
+}
+
+
+class ScanError(RuntimeError):
+    """Raised when a file cannot be scanned reliably."""
+
+
 def is_supported_file(file_path: Path) -> bool:
     """Check whether a file should be scanned."""
     filename = file_path.name.lower()
 
-    # Support .env, .env.local, .env.production, etc.
     is_env_file = filename == ".env" or filename.startswith(".env.")
 
-    # Support regular file extensions and environment files.
     if not is_env_file and file_path.suffix.lower() not in SUPPORTED_EXTENSIONS:
         return False
 
-    # Skip dependency and generated directories.
     if any(part.lower() in IGNORED_DIRS for part in file_path.parts):
         return False
 
@@ -67,12 +84,199 @@ def is_supported_file(file_path: Path) -> bool:
 
 
 
-class ScanError(RuntimeError):
-    """Raised when a file cannot be scanned reliably."""
+def find_json_command_line(
+    content: str,
+    server_name: str,
+    command: str,
+) -> int:
+    """Find the top-level command property in a matching MCP server."""
+
+    decoder = json.JSONDecoder()
+
+    try:
+        servers_match = re.search(
+            r'"mcpServers"\s*:\s*\{',
+            content,
+        )
+
+        if not servers_match:
+            return 1
+
+        position = servers_match.end()
+
+        while position < len(content):
+            while position < len(content) and (
+                content[position].isspace()
+                or content[position] == ","
+            ):
+                position += 1
+
+            if position >= len(content) or content[position] == "}":
+                return 1
+
+            key, key_end = decoder.raw_decode(content, position)
+
+            if not isinstance(key, str):
+                return 1
+
+            position = key_end
+
+            while position < len(content) and content[position].isspace():
+                position += 1
+
+            if position >= len(content) or content[position] != ":":
+                return 1
+
+            position += 1
+
+            while position < len(content) and content[position].isspace():
+                position += 1
+
+            value_start = position
+            value, value_end = decoder.raw_decode(content, value_start)
+
+            if key == server_name and isinstance(value, dict):
+                server_position = value_start + 1
+
+                while server_position < value_end:
+                    while server_position < value_end and (
+                        content[server_position].isspace()
+                        or content[server_position] == ","
+                    ):
+                        server_position += 1
+
+                    if (
+                        server_position >= value_end
+                        or content[server_position] == "}"
+                    ):
+                        break
+
+                    property_start = server_position
+                    property_name, property_end = decoder.raw_decode(
+                        content,
+                        server_position,
+                    )
+
+                    while (
+                        property_end < value_end
+                        and content[property_end].isspace()
+                    ):
+                        property_end += 1
+
+                    if (
+                        property_end >= value_end
+                        or content[property_end] != ":"
+                    ):
+                        return 1
+
+                    property_value_start = property_end + 1
+
+                    while (
+                        property_value_start < value_end
+                        and content[property_value_start].isspace()
+                    ):
+                        property_value_start += 1
+
+                    property_value, property_value_end = decoder.raw_decode(
+                        content,
+                        property_value_start,
+                    )
+
+                    if (
+                        property_name == "command"
+                        and property_value == command
+                    ):
+                        return (
+                            content.count("\n", 0, property_start) + 1
+                        )
+
+                    server_position = property_value_end
+
+                return 1
+
+            position = value_end
+
+    except (json.JSONDecodeError, ValueError):
+        return 1
+
+    return 1
+
+
+def scan_mcp_config(content: str, file_path: Path) -> list[dict]:
+    """Detect potentially unsafe shell execution in JSON MCP configurations."""
+    if file_path.suffix.lower() != ".json":
+        return []
+
+    try:
+        config = json.loads(content)
+    except json.JSONDecodeError as error:
+        if re.search(r'"mcpServers"\s*:', content):
+            raise ScanError(
+                f"Invalid JSON in MCP configuration '{file_path}' "
+                f"at line {error.lineno}, column {error.colno}: {error.msg}"
+            ) from error
+
+        return []
+
+    if not isinstance(config, dict):
+        return []
+
+    servers = config.get("mcpServers")
+
+    if not isinstance(servers, dict):
+        return []
+
+    findings = []
+
+    for server_name, server_config in servers.items():
+        if not isinstance(server_config, dict):
+            continue
+
+        command = server_config.get("command")
+        args = server_config.get("args", [])
+
+        if not isinstance(command, str) or not isinstance(args, list):
+            continue
+
+        # Handle both Unix and Windows executable paths.
+        executable = re.split(r"[\\/]", command.strip())[-1].lower()
+
+        # Remove the Windows executable extension.
+        if executable.endswith(".exe"):
+            executable = executable[:-4]
+
+        execution_flags = SHELL_EXECUTION_FLAGS.get(executable)
+
+        if not execution_flags:
+            continue
+
+        if not all(isinstance(arg, str) for arg in args):
+            continue
+
+        normalized_args = {arg.lower() for arg in args}
+
+        if not normalized_args.intersection(execution_flags):
+            continue
+
+        findings.append({
+            "rule_id": "AGT001",
+            "description": (
+                f"MCP server '{server_name}' uses a shell with inline command execution"
+            ),
+            "file": str(file_path),
+            "line": find_json_command_line(content, server_name, command),
+            "remediation": (
+                "Review this MCP server configuration. Prefer launching a trusted "
+                "executable directly with explicit arguments. If shell execution "
+                "is necessary, strictly validate inputs and restrict permissions."
+            ),
+        })
+
+    return findings
 
 
 def scan_file(file_path: Path) -> list[dict]:
-    """Scan one text file for potential hardcoded secrets."""
+    """Scan one supported text file for potential security issues."""
     findings = []
 
     try:
@@ -82,6 +286,7 @@ def scan_file(file_path: Path) -> list[dict]:
             f"Unable to read file '{file_path}': {error}"
         ) from error
 
+    # Existing secret detection.
     for line_number, line in enumerate(content.splitlines(), start=1):
         for rule_id, description, pattern, remediation in SECRET_PATTERNS:
             if pattern.search(line):
@@ -93,8 +298,10 @@ def scan_file(file_path: Path) -> list[dict]:
                     "remediation": remediation,
                 })
 
-    return findings
+    # New AI-agent/MCP security detection.
+    findings.extend(scan_mcp_config(content, file_path))
 
+    return findings
 
 
 def scan_directory(root: Path) -> list[dict]:
@@ -146,7 +353,6 @@ def get_changed_files(root: Path, base_revision: str) -> list[Path]:
         relative_path = Path(os.fsdecode(raw_path))
         absolute_path = (root / relative_path).resolve()
 
-        # Do not allow paths outside the repository.
         if not absolute_path.is_relative_to(root):
             continue
 
@@ -173,12 +379,14 @@ def main():
     parser = argparse.ArgumentParser(
         description="PR-Sentinel security scanner"
     )
+
     parser.add_argument(
         "root",
         nargs="?",
         default=".",
         help="Repository directory (default: current directory)",
     )
+
     parser.add_argument(
         "--base",
         help="Git base revision. When supplied, only changed files are scanned.",
@@ -220,7 +428,9 @@ def main():
         print(f"\nTotal findings: {len(findings)}")
         sys.exit(1)
 
-    print(f"PR-Sentinel: No potential hardcoded secrets detected ({scan_mode}).")
+    print(
+        f"PR-Sentinel: No potential security issues detected ({scan_mode})."
+    )
     sys.exit(0)
 
 
