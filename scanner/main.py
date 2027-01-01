@@ -50,13 +50,25 @@ SUPPORTED_EXTENSIONS = {
 
 def is_supported_file(file_path: Path) -> bool:
     """Check whether a file should be scanned."""
-    if file_path.suffix.lower() not in SUPPORTED_EXTENSIONS:
+    filename = file_path.name.lower()
+
+    # Support .env, .env.local, .env.production, etc.
+    is_env_file = filename == ".env" or filename.startswith(".env.")
+
+    # Support regular file extensions and environment files.
+    if not is_env_file and file_path.suffix.lower() not in SUPPORTED_EXTENSIONS:
         return False
 
-    if any(part in IGNORED_DIRS for part in file_path.parts):
+    # Skip dependency and generated directories.
+    if any(part.lower() in IGNORED_DIRS for part in file_path.parts):
         return False
 
     return True
+
+
+
+class ScanError(RuntimeError):
+    """Raised when a file cannot be scanned reliably."""
 
 
 def scan_file(file_path: Path) -> list[dict]:
@@ -65,8 +77,10 @@ def scan_file(file_path: Path) -> list[dict]:
 
     try:
         content = file_path.read_text(encoding="utf-8")
-    except (OSError, UnicodeError):
-        return findings
+    except (OSError, UnicodeError) as error:
+        raise ScanError(
+            f"Unable to read file '{file_path}': {error}"
+        ) from error
 
     for line_number, line in enumerate(content.splitlines(), start=1):
         for rule_id, description, pattern, remediation in SECRET_PATTERNS:
@@ -80,6 +94,7 @@ def scan_file(file_path: Path) -> list[dict]:
                 })
 
     return findings
+
 
 
 def scan_directory(root: Path) -> list[dict]:
