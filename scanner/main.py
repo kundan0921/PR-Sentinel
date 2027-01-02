@@ -274,6 +274,190 @@ def scan_mcp_config(content: str, file_path: Path) -> list[dict]:
 
     return findings
 
+def find_claude_allow_rule_lines(content: str) -> list[tuple[str, int]]:
+    """Find each string rule and its line inside root permissions.allow."""
+    decoder = json.JSONDecoder()
+    position = 0
+
+    def skip_whitespace(pos):
+        while pos < len(content) and content[pos].isspace():
+            pos += 1
+        return pos
+
+    position = skip_whitespace(position)
+
+    if position >= len(content) or content[position] != "{":
+        return []
+
+    position += 1
+
+    while position < len(content):
+        position = skip_whitespace(position)
+
+        if position < len(content) and content[position] == ",":
+            position += 1
+            continue
+
+        if position >= len(content) or content[position] == "}":
+            return []
+
+        key, key_end = decoder.raw_decode(content, position)
+        position = skip_whitespace(key_end)
+
+        if position >= len(content) or content[position] != ":":
+            return []
+
+        value_start = skip_whitespace(position + 1)
+        value, value_end = decoder.raw_decode(content, value_start)
+
+        if key == "permissions" and isinstance(value, dict):
+            permission_position = skip_whitespace(value_start + 1)
+
+            while permission_position < value_end:
+                permission_position = skip_whitespace(permission_position)
+
+                if content[permission_position] == ",":
+                    permission_position += 1
+                    continue
+
+                if content[permission_position] == "}":
+                    break
+
+                permission_key, permission_key_end = decoder.raw_decode(
+                    content,
+                    permission_position,
+                )
+
+                permission_position = skip_whitespace(permission_key_end)
+
+                if content[permission_position] != ":":
+                    return []
+
+                rule_start = skip_whitespace(permission_position + 1)
+                rule_value, rule_end = decoder.raw_decode(
+                    content,
+                    rule_start,
+                )
+
+                if permission_key == "allow" and isinstance(rule_value, list):
+                    results = []
+                    array_position = skip_whitespace(rule_start + 1)
+
+                    for item in rule_value:
+                        array_position = skip_whitespace(array_position)
+
+                        if (
+                            array_position < len(content)
+                            and content[array_position] == ","
+                        ):
+                            array_position = skip_whitespace(
+                                array_position + 1
+                            )
+
+                        item_start = array_position
+                        parsed_item, item_end = decoder.raw_decode(
+                            content,
+                            item_start,
+                        )
+
+                        if isinstance(parsed_item, str):
+                            line = content.count("\n", 0, item_start) + 1
+                            results.append((parsed_item, line))
+
+                        array_position = item_end
+
+                    return results
+
+                permission_position = rule_end
+
+            return []
+
+        position = value_end
+
+    return []
+
+
+def scan_claude_settings(content: str, file_path: Path) -> list[dict]:
+    """Detect overly broad allow rules in Claude Code project settings."""
+
+    if (
+        file_path.parent.name != ".claude"
+        or file_path.name not in {
+            "settings.json",
+            "settings.local.json",
+        }
+    ):
+        return []
+
+    try:
+        config = json.loads(content)
+    except json.JSONDecodeError as error:
+        if re.search(r'"permissions"\s*:', content):
+            raise ScanError(
+                f"Invalid Claude Code settings JSON in '{file_path}' "
+                f"at line {error.lineno}, column {error.colno}: {error.msg}"
+            ) from error
+
+        return []
+
+    if not isinstance(config, dict):
+        return []
+
+    permissions = config.get("permissions")
+
+    if not isinstance(permissions, dict):
+        return []
+
+    allow_rules = permissions.get("allow", [])
+
+    if not isinstance(allow_rules, list):
+        return []
+
+    rule_lines = find_claude_allow_rule_lines(content)
+    findings = []
+
+    for rule, line in rule_lines:
+        if rule not in allow_rules:
+            continue
+
+        is_unrestricted_bash = rule in {"Bash", "Bash(*)"}
+        is_all_tools_from_mcp_server = (
+            re.fullmatch(r"mcp__.+__\*", rule) is not None
+        )
+
+        if not (
+            is_unrestricted_bash
+            or is_all_tools_from_mcp_server
+        ):
+            continue
+
+        if is_unrestricted_bash:
+            description = (
+                "Claude Code permission allows unrestricted Bash execution "
+                f"through rule '{rule}'"
+            )
+        else:
+            server_name = rule[len("mcp__"):-len("__*")]
+            description = (
+                f"Claude Code permission allows every tool from MCP server "
+                f"'{server_name}' through rule '{rule}'"
+            )
+
+        findings.append({
+            "rule_id": "AGT002",
+            "description": description,
+            "file": str(file_path),
+            "line": line,
+            "remediation": (
+                "Replace broad tool permissions with narrowly scoped rules "
+                "for the specific commands or MCP tools required. Remove "
+                "unnecessary allow rules and use ask or deny rules where "
+                "appropriate."
+            ),
+        })
+
+    return findings
+
 
 def scan_file(file_path: Path) -> list[dict]:
     """Scan one supported text file for potential security issues."""
@@ -300,6 +484,7 @@ def scan_file(file_path: Path) -> list[dict]:
 
     # New AI-agent/MCP security detection.
     findings.extend(scan_mcp_config(content, file_path))
+    findings.extend(scan_claude_settings(content, file_path))
 
     return findings
 
@@ -409,7 +594,11 @@ def main():
             scan_mode = "changed files"
         else:
             findings = scan_directory(root)
-            scan_mode = "full repository"
+
+            if args.root == ".":
+                scan_mode = "full repository"
+            else:
+                scan_mode = f"directory: {root}"
 
     except RuntimeError as error:
         print(f"PR-Sentinel error: {error}")
