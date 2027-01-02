@@ -317,5 +317,232 @@ class TestAgentSecurity(unittest.TestCase):
         self.assertEqual(len(agent_findings), 1)
         self.assertEqual(agent_findings[0]["line"], 11)
 
+
+    # AGT003 — MCP credential exposure tests
+
+    def test_detects_github_token_in_mcp_environment(self):
+        config = {
+            "mcpServers": {
+                "github": {
+                    "command": "npx",
+                    "args": ["github-mcp-server"],
+                    "env": {
+                        "GITHUB_TOKEN": "ghp_example_hardcoded_token"
+                    },
+                }
+            }
+        }
+
+        findings = scan_file(self.write_config(config))
+        agent_findings = self.get_findings_by_rule(findings, "AGT003")
+
+        self.assertEqual(len(agent_findings), 1)
+
+    def test_detects_aws_secret_access_key_in_mcp_environment(self):
+        config = {
+            "mcpServers": {
+                "aws": {
+                    "command": "node",
+                    "args": ["server.js"],
+                    "env": {
+                        "AWS_SECRET_ACCESS_KEY": "example-hardcoded-secret"
+                    },
+                }
+            }
+        }
+
+        findings = scan_file(self.write_config(config))
+        agent_findings = self.get_findings_by_rule(findings, "AGT003")
+
+        self.assertEqual(len(agent_findings), 1)
+
+    def test_ignores_environment_variable_references(self):
+        config = {
+            "mcpServers": {
+                "github": {
+                    "command": "npx",
+                    "env": {
+                        "GITHUB_TOKEN": "${GITHUB_TOKEN}",
+                        "AWS_SECRET_ACCESS_KEY": "${env:AWS_SECRET_ACCESS_KEY}",
+                    },
+                }
+            }
+        }
+
+        findings = scan_file(self.write_config(config))
+        self.assertFalse(self.get_findings_by_rule(findings, "AGT003"))
+
+    def test_ignores_placeholder_credentials(self):
+        config = {
+            "mcpServers": {
+                "github": {
+                    "command": "npx",
+                    "env": {
+                        "GITHUB_TOKEN": "YOUR_GITHUB_TOKEN_HERE",
+                        "AWS_SECRET_ACCESS_KEY": "REPLACE_ME",
+                    },
+                }
+            }
+        }
+
+        findings = scan_file(self.write_config(config))
+        self.assertFalse(self.get_findings_by_rule(findings, "AGT003"))
+
+    def test_ignores_normal_environment_variables(self):
+        config = {
+            "mcpServers": {
+                "test-server": {
+                    "command": "node",
+                    "env": {
+                        "PORT": "3000",
+                        "NODE_ENV": "production",
+                        "PATH": "/usr/bin",
+                    },
+                }
+            }
+        }
+
+        findings = scan_file(self.write_config(config))
+        self.assertFalse(self.get_findings_by_rule(findings, "AGT003"))
+
+    def test_ignores_unrelated_json_environment_values(self):
+        config = {
+            "application": {
+                "env": {
+                    "GITHUB_TOKEN": "example-hardcoded-token"
+                }
+            }
+        }
+
+        findings = scan_file(self.write_config(config))
+        self.assertFalse(self.get_findings_by_rule(findings, "AGT003"))
+
+    def test_reports_correct_line_for_mcp_credential(self):
+        config = {
+            "mcpServers": {
+                "github": {
+                    "command": "npx",
+                    "env": {
+                        "GITHUB_TOKEN": "ghp_example_hardcoded_token"
+                    },
+                }
+            }
+        }
+
+        findings = scan_file(self.write_config(config))
+        agent_findings = self.get_findings_by_rule(findings, "AGT003")
+
+        self.assertEqual(len(agent_findings), 1)
+        self.assertEqual(agent_findings[0]["line"], 6)
+
+    def test_never_discloses_credential_value_in_finding(self):
+        secret = "ghp_super_secret_example_12345"
+
+        config = {
+            "mcpServers": {
+                "github": {
+                    "command": "npx",
+                    "env": {
+                        "GITHUB_TOKEN": secret
+                    },
+                }
+            }
+        }
+
+        findings = scan_file(self.write_config(config))
+        agent_findings = self.get_findings_by_rule(findings, "AGT003")
+
+        self.assertEqual(len(agent_findings), 1)
+        self.assertNotIn(secret, str(agent_findings))
+
+
+    def test_detects_api_key_in_mcp_json_environment(self):
+        config = {
+            "mcpServers": {
+                "github": {
+                    "command": "npx",
+                    "env": {
+                        "API_KEY": "example_api_key_value_123"
+                    },
+                }
+            }
+        }
+
+        findings = scan_file(self.write_config(config))
+
+        self.assertTrue(self.get_findings_by_rule(findings, "AGT003"))
+        self.assertFalse(self.get_findings_by_rule(findings, "SEC002"))
+
+
+    def test_detects_credentials_without_server_command(self):
+        config = {
+            "mcpServers": {
+                "github": {
+                    "env": {
+                        "GITHUB_TOKEN": "ghp_example_hardcoded_token"
+                    }
+                }
+            }
+        }
+
+        findings = scan_file(self.write_config(config))
+        agent_findings = self.get_findings_by_rule(findings, "AGT003")
+
+        self.assertEqual(len(agent_findings), 1)
+
+    def test_detects_credentials_in_multiple_mcp_servers(self):
+        config = {
+            "mcpServers": {
+                "github": {
+                    "env": {
+                        "GITHUB_TOKEN": "ghp_example_hardcoded_token"
+                    }
+                },
+                "aws": {
+                    "env": {
+                        "AWS_SECRET_ACCESS_KEY": "example-hardcoded-secret"
+                    }
+                },
+            }
+        }
+
+        findings = scan_file(self.write_config(config))
+        agent_findings = self.get_findings_by_rule(findings, "AGT003")
+
+        self.assertEqual(len(agent_findings), 2)
+        self.assertIn("github", agent_findings[0]["description"])
+        self.assertIn("aws", agent_findings[1]["description"])
+
+    def test_ignores_environment_variable_reference_without_braces(self):
+        config = {
+            "mcpServers": {
+                "github": {
+                    "env": {
+                        "GITHUB_TOKEN": "$GITHUB_TOKEN"
+                    }
+                }
+            }
+        }
+
+        findings = scan_file(self.write_config(config))
+
+        self.assertFalse(self.get_findings_by_rule(findings, "AGT003"))
+
+    def test_ignores_empty_mcp_credential_values(self):
+        config = {
+            "mcpServers": {
+                "github": {
+                    "env": {
+                        "GITHUB_TOKEN": "",
+                        "API_KEY": "   ",
+                    }
+                }
+            }
+        }
+
+        findings = scan_file(self.write_config(config))
+
+        self.assertFalse(self.get_findings_by_rule(findings, "AGT003"))
+
 if __name__ == "__main__":
     unittest.main()

@@ -202,8 +202,131 @@ def find_json_command_line(
     return 1
 
 
+def find_json_object_entries(content: str, object_start: int) -> list[tuple]:
+    """Return JSON object properties with their source positions and values."""
+    decoder = json.JSONDecoder()
+
+    def skip_whitespace(position):
+        while position < len(content) and content[position].isspace():
+            position += 1
+        return position
+
+    position = skip_whitespace(object_start)
+
+    if position >= len(content) or content[position] != "{":
+        return []
+
+    position += 1
+    entries = []
+
+    while position < len(content):
+        position = skip_whitespace(position)
+
+        if content[position] == "}":
+            break
+
+        if content[position] == ",":
+            position += 1
+            continue
+
+        key_start = position
+        key, key_end = decoder.raw_decode(content, position)
+
+        if not isinstance(key, str):
+            return []
+
+        position = skip_whitespace(key_end)
+
+        if position >= len(content) or content[position] != ":":
+            return []
+
+        value_start = skip_whitespace(position + 1)
+        value, value_end = decoder.raw_decode(content, value_start)
+
+        entries.append((key, key_start, value_start, value, value_end))
+        position = value_end
+
+    return entries
+
+
+MCP_CREDENTIAL_ENV_NAMES = {
+    "API_KEY",
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "GITLAB_TOKEN",
+    "AWS_SECRET_ACCESS_KEY",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GOOGLE_API_KEY",
+    "SLACK_BOT_TOKEN",
+    "DATABASE_PASSWORD",
+    "CLIENT_SECRET",
+    "PRIVATE_KEY",
+}
+
+ENVIRONMENT_REFERENCE_PATTERN = re.compile(
+    r"^(?:\$\{[^}]+\}|\$[A-Za-z_][A-Za-z0-9_]*|%[A-Za-z_][A-Za-z0-9_]*%)$"
+)
+
+CREDENTIAL_PLACEHOLDER_PATTERN = re.compile(
+    r"^(?:YOUR_.+_HERE|REPLACE_ME|CHANGEME|CHANGE_ME|PLACEHOLDER|<[^>]+>)$",
+    re.IGNORECASE,
+)
+
+
+def scan_mcp_env_credentials(
+    content: str,
+    file_path: Path,
+    server_name: str,
+    env_start: int,
+) -> list[dict]:
+    """Detect hardcoded credentials in an MCP server environment object."""
+    findings = []
+
+    entries = find_json_object_entries(content, env_start)
+
+    for env_name, key_start, _, value, _ in entries:
+        if not isinstance(env_name, str):
+            continue
+
+        normalized_name = env_name.upper()
+
+        if normalized_name not in MCP_CREDENTIAL_ENV_NAMES:
+            continue
+
+        if not isinstance(value, str) or not value.strip():
+            continue
+
+        credential = value.strip()
+
+        if ENVIRONMENT_REFERENCE_PATTERN.fullmatch(credential):
+            continue
+
+        if CREDENTIAL_PLACEHOLDER_PATTERN.fullmatch(credential):
+            continue
+
+        line = content.count("\n", 0, key_start) + 1
+
+        findings.append({
+            "rule_id": "AGT003",
+            "description": (
+                f"MCP server '{server_name}' contains a hardcoded "
+                f"credential in environment variable '{env_name}'"
+            ),
+            "file": str(file_path),
+            "line": line,
+            "remediation": (
+                "Remove the hardcoded credential from the MCP configuration. "
+                "Supply it through a secure environment variable or secret "
+                "manager, and rotate the exposed credential."
+            ),
+        })
+
+    return findings
+
+
 def scan_mcp_config(content: str, file_path: Path) -> list[dict]:
-    """Detect potentially unsafe shell execution in JSON MCP configurations."""
+    """Detect unsafe shell execution and hardcoded credentials in MCP configs."""
     if file_path.suffix.lower() != ".json":
         return []
 
@@ -228,20 +351,41 @@ def scan_mcp_config(content: str, file_path: Path) -> list[dict]:
 
     findings = []
 
-    for server_name, server_config in servers.items():
+    root_entries = find_json_object_entries(content, 0)
+    server_entries = []
+
+    for key, _, value_start, value, _ in root_entries:
+        if key == "mcpServers" and isinstance(value, dict):
+            server_entries = find_json_object_entries(content, value_start)
+            break
+
+    for server_name, _, server_start, server_config, _ in server_entries:
         if not isinstance(server_config, dict):
             continue
 
+        config_entries = find_json_object_entries(content, server_start)
+
+        # AGT003: Check MCP environment variables independently
+        # of the server command and arguments.
+        for key, _, env_start, env, _ in config_entries:
+            if key == "env" and isinstance(env, dict):
+                findings.extend(
+                  scan_mcp_env_credentials(
+                        content,
+                        file_path,
+                        server_name,
+                        env_start,
+                    )
+            )
+        # AGT001: Existing inline shell execution detection.
         command = server_config.get("command")
         args = server_config.get("args", [])
 
         if not isinstance(command, str) or not isinstance(args, list):
             continue
 
-        # Handle both Unix and Windows executable paths.
         executable = re.split(r"[\\/]", command.strip())[-1].lower()
 
-        # Remove the Windows executable extension.
         if executable.endswith(".exe"):
             executable = executable[:-4]
 
@@ -273,6 +417,7 @@ def scan_mcp_config(content: str, file_path: Path) -> list[dict]:
         })
 
     return findings
+
 
 def find_claude_allow_rule_lines(content: str) -> list[tuple[str, int]]:
     """Find each string rule and its line inside root permissions.allow."""
